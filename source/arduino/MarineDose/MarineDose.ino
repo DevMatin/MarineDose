@@ -917,13 +917,17 @@ bool otaFetchManifest(OtaManifest &m) {
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   http.setTimeout(15000);
   if (!http.begin(client, OTA_MANIFEST_URL)) {
-    otaFail("Could not open manifest URL");
+    otaFail("Manifest-URL konnte nicht geöffnet werden");
     return false;
   }
   int code = http.GET();
   if (code != HTTP_CODE_OK) {
-    char msg[64];
-    snprintf(msg, sizeof(msg), "Manifest request failed (HTTP %d)", code);
+    char msg[96];
+    if (code == HTTP_CODE_NOT_FOUND) {
+      copyCString(msg, sizeof(msg), "Kein Release gefunden. Bitte Tag vX.Y.Z auf GitHub veröffentlichen.");
+    } else {
+      snprintf(msg, sizeof(msg), "Manifest-Abruf fehlgeschlagen (HTTP %d)", code);
+    }
     http.end();
     otaFail(msg);
     return false;
@@ -931,12 +935,12 @@ bool otaFetchManifest(OtaManifest &m) {
   String body = http.getString();
   http.end();
   if (body.length() == 0 || body.length() > 4096) {
-    otaFail("Manifest is empty or too large");
+    otaFail("Manifest ist leer oder zu groß");
     return false;
   }
 
   if (manifestField(body, "hw") != FW_HW) {
-    otaFail("Manifest is for different hardware");
+    otaFail("Manifest ist für andere Hardware");
     return false;
   }
   m.version = manifestField(body, "version");
@@ -947,11 +951,11 @@ bool otaFetchManifest(OtaManifest &m) {
 
   int v[3];
   if (!parseVersion(m.version.c_str(), v) || m.version.length() >= sizeof(otaAvailableVersion)) {
-    otaFail("Manifest has an invalid version");
+    otaFail("Manifest hat ungültige Version");
     return false;
   }
   if (!m.url.startsWith(OTA_ALLOWED_URL_PREFIX)) {
-    otaFail("Manifest points to an untrusted URL");
+    otaFail("Manifest zeigt auf nicht vertrauenswürdige URL");
     return false;
   }
   bool hexOk = m.sha256.length() == 64;
@@ -959,11 +963,11 @@ bool otaFetchManifest(OtaManifest &m) {
     hexOk = isxdigit((unsigned char)m.sha256[i]);
   }
   if (!hexOk) {
-    otaFail("Manifest has an invalid SHA-256");
+    otaFail("Manifest hat ungültige SHA-256");
     return false;
   }
   if (m.size < 65536 || m.size > 4UL * 1024UL * 1024UL) {
-    otaFail("Manifest has an invalid firmware size");
+    otaFail("Manifest hat ungültige Firmware-Größe");
     return false;
   }
   return true;
@@ -992,11 +996,11 @@ struct Sha256Stream {
 bool otaDownloadAndFlash(const OtaManifest &m) {
   const esp_partition_t *target = esp_ota_get_next_update_partition(NULL);
   if (target == nullptr) {
-    otaFail("No OTA partition. Flash once via USB with the default partition scheme.");
+    otaFail("Keine OTA-Partition. Einmal per USB mit Default-Partition flashen.");
     return false;
   }
   if (m.size > target->size) {
-    otaFail("Firmware is larger than the OTA partition");
+    otaFail("Firmware ist größer als die OTA-Partition");
     return false;
   }
 
@@ -1006,13 +1010,13 @@ bool otaDownloadAndFlash(const OtaManifest &m) {
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   http.setTimeout(20000);
   if (!http.begin(client, m.url)) {
-    otaFail("Could not open firmware URL");
+    otaFail("Firmware-URL konnte nicht geöffnet werden");
     return false;
   }
   int code = http.GET();
   if (code != HTTP_CODE_OK) {
     char msg[64];
-    snprintf(msg, sizeof(msg), "Firmware download failed (HTTP %d)", code);
+    snprintf(msg, sizeof(msg), "Firmware-Download fehlgeschlagen (HTTP %d)", code);
     http.end();
     otaFail(msg);
     return false;
@@ -1020,7 +1024,7 @@ bool otaDownloadAndFlash(const OtaManifest &m) {
   int contentLength = http.getSize();
   if (contentLength > 0 && (size_t)contentLength != m.size) {
     http.end();
-    otaFail("Firmware size does not match manifest");
+    otaFail("Firmware-Größe stimmt nicht mit Manifest überein");
     return false;
   }
   if (!Update.begin(m.size, U_FLASH)) {
@@ -1044,7 +1048,7 @@ bool otaDownloadAndFlash(const OtaManifest &m) {
     size_t avail = stream->available();
     if (avail == 0) {
       if (!stream->connected() || millis() - lastData > 15000UL) {
-        failure = "Download interrupted";
+        failure = "Download unterbrochen";
         break;
       }
       vTaskDelay(pdMS_TO_TICKS(5));
@@ -1063,7 +1067,7 @@ bool otaDownloadAndFlash(const OtaManifest &m) {
     if (headerLen == sizeof(header) && written < sizeof(header)) {
       uint16_t chipId = header[12] | (header[13] << 8);
       if (header[0] != 0xE9 || chipId != 0x0000) {
-        failure = "Image is not ESP32 firmware";
+        failure = "Image ist keine ESP32-Firmware";
         break;
       }
     }
@@ -1082,11 +1086,11 @@ bool otaDownloadAndFlash(const OtaManifest &m) {
   uint8_t digest[32];
   sha.finish(digest);
 
-  if (failure == nullptr && written != m.size) failure = "Download incomplete";
+  if (failure == nullptr && written != m.size) failure = "Download unvollständig";
   if (failure == nullptr) {
     char hex[65];
     for (int i = 0; i < 32; i++) snprintf(hex + i * 2, 3, "%02x", digest[i]);
-    if (m.sha256 != hex) failure = "SHA-256 mismatch";
+    if (m.sha256 != hex) failure = "SHA-256 stimmt nicht";
   }
   if (failure != nullptr) {
     Update.abort();
@@ -1134,11 +1138,11 @@ void otaTask(void *arg) {
 
 // Runs in the loop task, so the idle check cannot race a pump start.
 const char *otaStart(OtaJob job) {
-  if (otaBusy) return "A firmware check or update is already running";
-  if (setupMode || WiFi.status() != WL_CONNECTED) return "Controller is not connected to WiFi";
-  if (time(nullptr) < MIN_VALID_EPOCH) return "Controller time is not synced yet";
+  if (otaBusy) return "Prüfung oder Update läuft bereits";
+  if (setupMode || WiFi.status() != WL_CONNECTED) return "Controller ist nicht mit WLAN verbunden";
+  if (time(nullptr) < MIN_VALID_EPOCH) return "Controller-Zeit ist noch nicht synchron";
   if (job == OTA_JOB_INSTALL) {
-    if (runState.running) return "Stop all pumps before installing an update";
+    if (runState.running) return "Vor dem Update alle Pumpen stoppen";
     otaInstalling = true;
   }
   otaBusy = true;
@@ -1147,7 +1151,7 @@ const char *otaStart(OtaJob job) {
   if (xTaskCreatePinnedToCore(otaTask, "ota", 12288, (void *)(uintptr_t)job, 1, nullptr, 0) != pdPASS) {
     otaBusy = false;
     otaInstalling = false;
-    return "Could not start update task";
+    return "Update-Task konnte nicht gestartet werden";
   }
   return nullptr;
 }
@@ -1243,11 +1247,11 @@ String htmlSetupPage() {
   }
   String html = R"HTML(
 <!DOCTYPE html>
-<html lang="en">
+<html lang="de">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>MarineDose Setup</title>
+  <title>MarineDose Einrichtung</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230d6efd'/%3E%3Cpath d='M32 9C25 19 17 28 17 39a15 15 0 0 0 30 0C47 28 39 19 32 9z' fill='white'/%3E%3Cpath d='M32 18C26 27 22 32 22 39a10 10 0 0 0 20 0C42 32 38 27 32 18z' fill='%230d6efd'/%3E%3Cpath d='M26 40c2 5 9 7 14 2' fill='none' stroke='white' stroke-width='4' stroke-linecap='round'/%3E%3C/svg%3E">
   <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
   <style>
@@ -1258,31 +1262,31 @@ String htmlSetupPage() {
 <body>
   <div class="container py-5">
     <div class="card p-4">
-      <h2 class="mb-3">MarineDose Setup</h2>
-      <p>Enter your WiFi network credentials and choose your timezone.</p>
+      <h2 class="mb-3">MarineDose Einrichtung</h2>
+      <p>WLAN-Zugangsdaten eingeben und Zeitzone wählen.</p>
       <form action="/wifiSave" method="GET">
         <div class="mb-3">
-          <label for="ssid" class="form-label">WiFi SSID</label>
+          <label for="ssid" class="form-label">WLAN-SSID</label>
           <input type="text" id="ssid" name="ssid" class="form-control" required>
         </div>
         <div class="mb-3">
-          <label for="pass" class="form-label">WiFi Password</label>
+          <label for="pass" class="form-label">WLAN-Passwort</label>
           <input type="password" id="pass" name="pass" class="form-control" required>
         </div>
         <div class="mb-3">
-          <label for="tz" class="form-label">Timezone</label>
+          <label for="tz" class="form-label">Zeitzone</label>
           <select id="tz" name="tz" class="form-select">
 )HTML";
   html += tzOptions;
   html += R"HTML(
           </select>
         </div>
-        <button type="submit" class="btn btn-primary">Save and Reboot</button>
+        <button type="submit" class="btn btn-primary">Speichern und neu starten</button>
       </form>
       <hr>
-      <p class="text-muted">The device will reboot after saving.  If it cannot
-        connect to your network it will return to setup mode.  The access point
-        uses password 12345678.</p>
+      <p class="text-muted">Nach dem Speichern startet das Gerät neu. Wenn die Verbindung
+        zum WLAN fehlschlägt, kehrt es in den Setup-Modus zurück. Passwort des
+        Zugangspunkts: 12345678.</p>
     </div>
   </div>
 </body>
@@ -1300,7 +1304,7 @@ String htmlSetupPage() {
 String htmlMainPage() {
   String html = R"HTML(
 <!DOCTYPE html>
-<html lang="en">
+<html lang="de">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -1407,13 +1411,13 @@ String htmlMainPage() {
           <div class="brand-mark"><i class="bi bi-droplet-half fs-3"></i></div>
           <div class="brand-copy">
             <h1 class="h3 mb-1">MarineDose</h1>
-            <div class="opacity-75">Aquarium dosing controller for calibrated, daily dosing.</div>
+            <div class="opacity-75">Dosiersteuerung für Aquarium – kalibriert und zeitgesteuert.</div>
           </div>
         </div>
         <div class="d-flex gap-2 flex-wrap justify-content-end">
-          <button class="btn btn-outline-light" type="button" data-bs-toggle="modal" data-bs-target="#aboutModal" title="Show product and creator information."><i class="bi bi-info-circle"></i> About</button>
-          <button class="btn btn-light" type="button" data-bs-toggle="collapse" data-bs-target="#debugLogPanel" aria-expanded="false" aria-controls="debugLogPanel" title="Show or hide a floating RAM-only debug log window."><i class="bi bi-terminal"></i> Show logs</button>
-          <button class="btn btn-danger" onclick="stopAll()" title="Immediately turns every pump output off. Use this if a pump is running when it should not."><i class="bi bi-stop-circle"></i> Emergency Stop</button>
+          <button class="btn btn-outline-light" type="button" data-bs-toggle="modal" data-bs-target="#aboutModal" title="Produktinformationen anzeigen."><i class="bi bi-info-circle"></i> Info</button>
+          <button class="btn btn-light" type="button" data-bs-toggle="collapse" data-bs-target="#debugLogPanel" aria-expanded="false" aria-controls="debugLogPanel" title="Debug-Protokoll ein- oder ausblenden (nur RAM)."><i class="bi bi-terminal"></i> Protokoll</button>
+          <button class="btn btn-danger" onclick="stopAll()" title="Schaltet alle Pumpen sofort aus."><i class="bi bi-stop-circle"></i> Not-Aus</button>
         </div>
       </div>
     </div>
@@ -1422,38 +1426,38 @@ String htmlMainPage() {
     <div class="collapse position-fixed top-0 end-0 debug-log-window" id="debugLogPanel">
       <div class="card debug-log-card text-light">
         <div class="card-header d-flex justify-content-between align-items-center">
-          <span><i class="bi bi-terminal"></i> Debug logs</span>
-          <button class="btn btn-sm btn-outline-light" type="button" data-bs-toggle="collapse" data-bs-target="#debugLogPanel" aria-label="Close logs"><i class="bi bi-x-lg"></i></button>
+          <span><i class="bi bi-terminal"></i> Debug-Protokoll</span>
+          <button class="btn btn-sm btn-outline-light" type="button" data-bs-toggle="collapse" data-bs-target="#debugLogPanel" aria-label="Protokoll schließen"><i class="bi bi-x-lg"></i></button>
         </div>
         <div class="card-body">
-          <textarea id="floatingLogContainer" class="debug-log-text" readonly>No logs yet.</textarea>
-          <div class="mini-help mt-2">RAM only. Clears on reboot. Serial Monitor at 115200 baud shows the live stream.</div>
+          <textarea id="floatingLogContainer" class="debug-log-text" readonly>Noch keine Einträge.</textarea>
+          <div class="mini-help mt-2">Nur im RAM. Wird beim Neustart gelöscht. Serieller Monitor: 115200 Baud.</div>
         </div>
       </div>
     </div>
     <section class="row g-3 mb-3">
       <div class="col-lg-5">
-        <div id="statusMsg" class="stat-card">Loading status...</div>
+        <div id="statusMsg" class="stat-card">Status wird geladen...</div>
       </div>
       <div class="col-sm-6 col-lg-3">
         <div class="stat-card">
-          <div class="stat-label">Controller Time</div>
+          <div class="stat-label">Controller-Zeit</div>
           <div class="stat-value" id="timeCard">--:--:--</div>
-          <div class="mini-help">Schedules use this clock.</div>
+          <div class="mini-help">Zeitpläne nutzen diese Uhr.</div>
         </div>
       </div>
       <div class="col-sm-6 col-lg-2">
         <div class="stat-card">
-          <div class="stat-label">Pumps</div>
+          <div class="stat-label">Pumpen</div>
           <div class="stat-value" id="pumpCountCard">--</div>
-          <div class="mini-help">Configured outputs</div>
+          <div class="mini-help">Aktive Kanäle</div>
         </div>
       </div>
       <div class="col-lg-2">
         <div class="stat-card">
-          <div class="stat-label">Schedules</div>
+          <div class="stat-label">Zeitpläne</div>
           <div class="stat-value" id="scheduleCountCard">--</div>
-          <div class="mini-help">Enabled rows</div>
+          <div class="mini-help">Aktive Einträge</div>
         </div>
       </div>
     </section>
@@ -1461,90 +1465,90 @@ String htmlMainPage() {
       <div class="d-flex align-items-start gap-3">
         <i class="bi bi-shield-check fs-3 text-primary"></i>
         <div class="help-copy">
-          <h2 class="h5 mb-2">Start with water before dosing additives <span class="question" title="A pump must be calibrated so the controller knows how long to run it for each milliliter.">?</span></h2>
+          <h2 class="h5 mb-2">Zuerst mit Wasser testen, bevor Additive dosiert werden <span class="question" title="Die Pumpe muss kalibriert sein, damit der Controller die Laufzeit pro Milliliter kennt.">?</span></h2>
           <ol>
-            <li>Prime the tube until liquid reaches the end of the dosing line.</li>
-            <li>Run calibration into a cup for 60 seconds.</li>
-            <li>Weigh the water in grams. For water, grams are almost the same as milliliters.</li>
-            <li>Save that number with Save Calibration.</li>
-            <li>Test a small manual dose before enabling schedules.</li>
+            <li>Leitung spülen, bis Flüssigkeit am Ende der Dosierleitung ankommt.</li>
+            <li>Kalibrierung 60 Sekunden in einen Becher laufen lassen.</li>
+            <li>Wasser in Gramm wiegen. Bei Wasser entspricht 1 g etwa 1 ml.</li>
+            <li>Wert mit „Kalibrierung speichern“ übernehmen.</li>
+            <li>Kleine manuelle Dosis testen, bevor Zeitpläne aktiviert werden.</li>
           </ol>
         </div>
       </div>
     </div>
     <div id="pumpContainer"></div>
-    <h2 class="h4 icon-title mt-4 mb-3"><i class="bi bi-gear text-primary"></i> Settings</h2>
+    <h2 class="h4 icon-title mt-4 mb-3"><i class="bi bi-gear text-primary"></i> Einstellungen</h2>
     <div class="panel p-3 mb-3">
-      <h2 class="h5 section-title mb-2"><i class="bi bi-diagram-3 text-primary"></i> Pump Channels <span class="question" title="Number of pump outputs this controller uses. Channels are assigned to GPIO 25, 26, 27, 14, 32, 33, 18, 19 in that order.">?</span></h2>
-      <p class="mini-help">Hidden channels keep their names, calibration, and schedules. Their scheduled dosing is paused until you turn it on again.</p>
+      <h2 class="h5 section-title mb-2"><i class="bi bi-diagram-3 text-primary"></i> Pumpenkanäle <span class="question" title="Anzahl der Pumpenausgänge. Reihenfolge GPIO 25, 26, 27, 14, 32, 33, 18, 19.">?</span></h2>
+      <p class="mini-help">Ausgeblendete Kanäle behalten Name, Kalibrierung und Zeitpläne. Die Zeitplanung ist pausiert, bis Sie sie wieder einschalten.</p>
       <div class="d-flex flex-wrap gap-2 align-items-end action-row">
         <div>
-          <label for="pumpCountSelect" class="form-label">Active channels</label>
+          <label for="pumpCountSelect" class="form-label">Aktive Kanäle</label>
           <select id="pumpCountSelect" class="form-select">
-            <option value="2">2 channels (GPIO 25, 26)</option>
-            <option value="4">4 channels (GPIO 25, 26, 27, 14)</option>
-            <option value="8">8 channels (all outputs, adds GPIO 32, 33, 18, 19)</option>
+            <option value="2">2 Kanäle (GPIO 25, 26)</option>
+            <option value="4">4 Kanäle (GPIO 25, 26, 27, 14)</option>
+            <option value="8">8 Kanäle (alle Ausgänge, plus GPIO 32, 33, 18, 19)</option>
           </select>
         </div>
-        <button id="pumpCountSave" class="btn btn-primary" onclick="savePumpCount()" title="Saves the channel count on this controller."><i class="bi bi-save"></i> Save Channels</button>
+        <button id="pumpCountSave" class="btn btn-primary" onclick="savePumpCount()" title="Speichert die Kanalanzahl auf diesem Controller."><i class="bi bi-save"></i> Kanäle speichern</button>
       </div>
       <div class="hint" id="pumpCountHint"></div>
     </div>
     <div class="panel p-3 mb-3">
-      <h2 class="h5 section-title mb-2"><i class="bi bi-cloud-arrow-down text-primary"></i> Firmware Updates <span class="question" title="The controller checks GitHub releases over HTTPS. Only verified ESP32 firmware is installed, and only while all pumps are stopped. WiFi, channels, calibration, and schedules are kept.">?</span></h2>
+      <h2 class="h5 section-title mb-2"><i class="bi bi-cloud-arrow-down text-primary"></i> Firmware-Updates <span class="question" title="Der Controller prüft GitHub-Releases per HTTPS. Es wird nur geprüfte ESP32-Firmware installiert, und nur wenn alle Pumpen stehen. WLAN, Kanäle, Kalibrierung und Zeitpläne bleiben erhalten.">?</span></h2>
       <div class="row g-2 mb-2">
-        <div class="col-sm-4"><div class="stat-label">Installed</div><div class="fw-semibold" id="fwInstalled">-</div></div>
-        <div class="col-sm-4"><div class="stat-label">Available</div><div class="fw-semibold" id="fwAvailable">-</div></div>
+        <div class="col-sm-4"><div class="stat-label">Installiert</div><div class="fw-semibold" id="fwInstalled">-</div></div>
+        <div class="col-sm-4"><div class="stat-label">Verfügbar</div><div class="fw-semibold" id="fwAvailable">-</div></div>
         <div class="col-sm-4"><div class="stat-label">Status</div><div class="fw-semibold" id="fwState">-</div></div>
       </div>
-      <div class="progress mb-2 d-none" id="fwProgressWrap" role="progressbar" aria-label="Update progress"><div class="progress-bar" id="fwProgress" style="width:0%"></div></div>
+      <div class="progress mb-2 d-none" id="fwProgressWrap" role="progressbar" aria-label="Update-Fortschritt"><div class="progress-bar" id="fwProgress" style="width:0%"></div></div>
       <div class="hint mb-2" id="fwHint"></div>
       <div class="d-flex flex-wrap gap-2 mb-3 action-row">
-        <button class="btn btn-outline-primary" id="fwCheckBtn" onclick="otaCheck()" title="Checks GitHub for a newer firmware release."><i class="bi bi-arrow-repeat"></i> Check Now</button>
-        <button class="btn btn-success" id="fwInstallBtn" onclick="otaInstall()" disabled title="Downloads, verifies, and installs the available firmware, then restarts."><i class="bi bi-download"></i> Install Update</button>
+        <button class="btn btn-outline-primary" id="fwCheckBtn" onclick="otaCheck()" title="Prüft auf GitHub, ob eine neuere Firmware vorliegt."><i class="bi bi-arrow-repeat"></i> Jetzt prüfen</button>
+        <button class="btn btn-success" id="fwInstallBtn" onclick="otaInstall()" disabled title="Lädt die Firmware herunter, prüft und installiert sie, danach Neustart."><i class="bi bi-download"></i> Update installieren</button>
       </div>
       <div class="form-check form-switch">
         <input class="form-check-input" type="checkbox" id="fwAuto" onchange="otaAuto()">
-        <label class="form-check-label" for="fwAuto">Install updates automatically when all pumps are idle</label>
+        <label class="form-check-label" for="fwAuto">Updates automatisch installieren, wenn alle Pumpen stehen</label>
       </div>
     </div>
     <div class="panel p-3 mb-3">
-      <h2 class="h5 section-title mb-2"><i class="bi bi-clock text-primary"></i> Timezone <span class="question" title="Schedules use this timezone. If the timezone is wrong, doses can happen at the wrong hour.">?</span></h2>
-      <p class="mb-2">Current timezone: <span class="badge text-bg-light border" id="tzCurrent"></span></p>
+      <h2 class="h5 section-title mb-2"><i class="bi bi-clock text-primary"></i> Zeitzone <span class="question" title="Zeitpläne nutzen diese Zeitzone. Bei falscher Einstellung laufen Dosen zur falschen Uhrzeit.">?</span></h2>
+      <p class="mb-2">Aktuelle Zeitzone: <span class="badge text-bg-light border" id="tzCurrent"></span></p>
       <div class="mb-3">
-        <label for="tzSelect" class="form-label">Change timezone:</label>
+        <label for="tzSelect" class="form-label">Zeitzone ändern:</label>
         <select id="tzSelect" class="form-select">
           <!-- Options will be inserted via JavaScript -->
         </select>
-        <div class="hint">Change this if scheduled doses happen at the wrong local time.</div>
+        <div class="hint">Ändern, wenn geplante Dosen zur falschen Ortszeit laufen.</div>
       </div>
-      <button class="btn btn-primary" onclick="saveTZ()" title="Stores the selected timezone in the ESP32 memory."><i class="bi bi-save"></i> Save Timezone</button>
+      <button class="btn btn-primary" onclick="saveTZ()" title="Speichert die gewählte Zeitzone im ESP32."><i class="bi bi-save"></i> Zeitzone speichern</button>
     </div>
     <div class="panel p-3 mb-3">
-      <h2 class="h5 section-title mb-2"><i class="bi bi-wifi text-primary"></i> WiFi Setup <span class="question" title="Use this only when you want the controller to forget the current WiFi and return to setup access point mode. Pump calibration and schedules are kept.">?</span></h2>
-      <p class="mini-help">This clears WiFi only. Pump names, calibration values, and schedules stay saved.</p>
-      <button class="btn btn-warning" onclick="resetWifi()" title="Forgets the WiFi network and reboots into MarineDose setup mode."><i class="bi bi-router"></i> Reset WiFi / Reenter Setup</button>
+      <h2 class="h5 section-title mb-2"><i class="bi bi-wifi text-primary"></i> WLAN-Einrichtung <span class="question" title="Nur nutzen, wenn das aktuelle WLAN vergessen und der Setup-Zugangspunkt gestartet werden soll. Kalibrierung und Zeitpläne bleiben erhalten.">?</span></h2>
+      <p class="mini-help">Löscht nur WLAN. Pumpennamen, Kalibrierung und Zeitpläne bleiben gespeichert.</p>
+      <button class="btn btn-warning" onclick="resetWifi()" title="Vergisst das WLAN und startet im MarineDose-Setup-Modus neu."><i class="bi bi-router"></i> WLAN zurücksetzen / Setup</button>
     </div>
     <div class="panel p-3 mb-3 border-danger">
-      <h2 class="h5 section-title mb-2 text-danger"><i class="bi bi-exclamation-octagon"></i> Factory Reset <span class="question" title="This clears all MarineDose saved memory: WiFi, timezone, pump names, calibration rates, schedules, and schedule history.">?</span></h2>
-      <p class="mini-help">This returns the controller to default setup mode and clears all saved pump settings. Use only when you want to start from zero.</p>
-      <button class="btn btn-outline-danger" onclick="factoryReset()" title="Deletes all saved settings from ESP32 NVS and reboots into setup mode."><i class="bi bi-trash3"></i> Restore Factory Defaults</button>
+      <h2 class="h5 section-title mb-2 text-danger"><i class="bi bi-exclamation-octagon"></i> Werkseinstellungen <span class="question" title="Löscht den gesamten MarineDose-Speicher: WLAN, Zeitzone, Pumpennamen, Kalibrierung, Zeitpläne und Verlauf.">?</span></h2>
+      <p class="mini-help">Setzt den Controller in den Setup-Modus zurück und löscht alle gespeicherten Pumpeneinstellungen. Nur nutzen, wenn Sie bei null beginnen wollen.</p>
+      <button class="btn btn-outline-danger" onclick="factoryReset()" title="Löscht alle gespeicherten Einstellungen und startet im Setup-Modus neu."><i class="bi bi-trash3"></i> Werkseinstellungen wiederherstellen</button>
     </div>
   </main>
   <div class="modal fade" id="aboutModal" tabindex="-1" aria-labelledby="aboutModalLabel" aria-hidden="true">
     <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
       <div class="modal-content">
         <div class="modal-header">
-          <h2 class="modal-title h5" id="aboutModalLabel"><i class="bi bi-droplet-half text-primary"></i> About MarineDose</h2>
-          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close about"></button>
+          <h2 class="modal-title h5" id="aboutModalLabel"><i class="bi bi-droplet-half text-primary"></i> Über MarineDose</h2>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Schließen"></button>
         </div>
         <div class="modal-body about-copy">
-          <p>MarineDose is an open source, affordable, and modular ESP32 dosing controller for aquariums.</p>
-          <p>It drives 2, 4, or 8 calibrated peristaltic pumps with daily schedules, manual doses, priming, and calibration, and updates itself over Wi-Fi.</p>
+          <p>MarineDose ist eine offene, günstige und modulare ESP32-Dosiersteuerung für Aquarien.</p>
+          <p>Steuert 2, 4 oder 8 kalibrierte Schlauchpumpen mit Tageszeitplänen, manueller Dosis, Spülen und Kalibrierung und aktualisiert sich per WLAN.</p>
           <p class="tagline">Firmware <span id="aboutFwVersion">-</span></p>
         </div>
         <div class="modal-footer">
-          <button type="button" class="btn btn-primary" data-bs-dismiss="modal">Close</button>
+          <button type="button" class="btn btn-primary" data-bs-dismiss="modal">Schließen</button>
         </div>
       </div>
     </div>
@@ -1569,13 +1573,13 @@ String htmlMainPage() {
       statusTimer = setTimeout(loadStatus, ms);
     };
     const otaStateText = {
-      idle: 'Not checked yet',
-      checking: 'Checking...',
-      up_to_date: 'Up to date',
-      available: 'Update available',
-      downloading: 'Downloading and installing...',
-      rebooting: 'Restarting with new firmware...',
-      error: 'Error'
+      idle: 'Noch nicht geprüft',
+      checking: 'Prüfung läuft...',
+      up_to_date: 'Aktuell',
+      available: 'Update verfügbar',
+      downloading: 'Download und Installation...',
+      rebooting: 'Neustart mit neuer Firmware...',
+      error: 'Fehler'
     };
     const renderSettings = (data) => {
       const sel = document.getElementById('pumpCountSelect');
@@ -1584,7 +1588,7 @@ String htmlMainPage() {
       const installing = ota.state === 'downloading' || ota.state === 'rebooting';
       document.getElementById('pumpCountSave').disabled = data.running || installing;
       document.getElementById('pumpCountHint').textContent = data.running ?
-        'Stop the running pump before changing channels.' : `${data.pumpCount} of ${data.maxPumps} outputs active.`;
+        'Laufende Pumpe stoppen, bevor Kanäle geändert werden.' : `${data.pumpCount} von ${data.maxPumps} Ausgängen aktiv.`;
       document.getElementById('fwInstalled').textContent = data.fwVersion;
       document.getElementById('aboutFwVersion').textContent = data.fwVersion;
       document.getElementById('fwAvailable').textContent = ota.updateAvailable ? ota.available : (ota.state === 'up_to_date' ? data.fwVersion : '-');
@@ -1592,10 +1596,10 @@ String htmlMainPage() {
       document.getElementById('fwProgressWrap').classList.toggle('d-none', !installing);
       document.getElementById('fwProgress').style.width = `${ota.progress || 0}%`;
       const hints = [];
-      if (ota.error) hints.push(`Last error: ${ota.error}`);
-      if (ota.lastCheck) hints.push(`Last check: ${ota.lastCheck}`);
-      if (ota.updateAvailable && data.running) hints.push('Stop all pumps to install.');
-      if (installing) hints.push('Pumps are locked during the update.');
+      if (ota.error) hints.push(`Letzter Fehler: ${ota.error}`);
+      if (ota.lastCheck) hints.push(`Letzte Prüfung: ${ota.lastCheck}`);
+      if (ota.updateAvailable && data.running) hints.push('Zum Installieren alle Pumpen stoppen.');
+      if (installing) hints.push('Pumpen sind während des Updates gesperrt.');
       document.getElementById('fwHint').textContent = hints.join(' | ');
       document.getElementById('fwCheckBtn').disabled = !!ota.busy;
       document.getElementById('fwInstallBtn').disabled = !ota.updateAvailable || !!ota.busy || data.running;
@@ -1610,7 +1614,7 @@ String htmlMainPage() {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         data = await res.json();
       } catch (err) {
-        document.getElementById('statusMsg').textContent = 'Controller not reachable - retrying...';
+        document.getElementById('statusMsg').textContent = 'Controller nicht erreichbar – erneuter Versuch...';
         scheduleRefresh(5000);
         return;
       }
@@ -1618,12 +1622,12 @@ String htmlMainPage() {
       scheduleRefresh(data.ota && data.ota.busy ? 2000 : 10000);
       try {
       const runningPump = data.pumps && data.runningPump >= 0 ? data.pumps[data.runningPump] : null;
-      const controllerTime = data.timeValid ? `Controller time: ${escapeHtml(data.currentTime)}` : 'Controller time is not synced yet - schedules will not run';
+      const controllerTime = data.timeValid ? `Controller-Zeit: ${escapeHtml(data.currentTime)}` : 'Controller-Zeit noch nicht synchron – Zeitpläne laufen nicht';
       const activeScheduleRows = data.pumps.reduce((total, pump) => total + pump.schedules.filter(s => s.enabled).length, 0);
       document.getElementById('statusMsg').innerHTML = data.running ?
-        `<div class="stat-label">Pump Status</div><div class="status-line status-active mt-1"><i class="bi bi-activity"></i> <b>Active:</b> Pump ${data.runningPump + 1}${runningPump ? ' - ' + escapeHtml(runningPump.name) : ''}</div><div class="mini-help mt-1">Reason: ${escapeHtml(data.runningReason)}. ${controllerTime}</div>` :
-        `<div class="stat-label">Pump Status</div><div class="status-line status-idle mt-1"><i class="bi bi-check-circle"></i> <b>All pumps idle.</b></div><div class="mini-help mt-1">${controllerTime}</div>`;
-      document.getElementById('timeCard').textContent = data.timeValid ? data.currentTime : 'Not synced';
+        `<div class="stat-label">Pumpenstatus</div><div class="status-line status-active mt-1"><i class="bi bi-activity"></i> <b>Aktiv:</b> Pumpe ${data.runningPump + 1}${runningPump ? ' - ' + escapeHtml(runningPump.name) : ''}</div><div class="mini-help mt-1">Grund: ${escapeHtml(data.runningReason)}. ${controllerTime}</div>` :
+        `<div class="stat-label">Pumpenstatus</div><div class="status-line status-idle mt-1"><i class="bi bi-check-circle"></i> <b>Alle Pumpen stehen.</b></div><div class="mini-help mt-1">${controllerTime}</div>`;
+      document.getElementById('timeCard').textContent = data.timeValid ? data.currentTime : 'Nicht synchron';
       document.getElementById('pumpCountCard').textContent = data.pumps.length;
       document.getElementById('scheduleCountCard').textContent = activeScheduleRows;
       // Render timezone
@@ -1651,11 +1655,11 @@ String htmlMainPage() {
         const pumpRate = Number(p.mlPerSec);
         const rateIsConfigured = pumpRate >= 0.01;
         const rateValue = rateIsConfigured ? pumpRate.toFixed(4) : '';
-        const ratePlaceholder = 'Not calibrated yet - use Save Calibration with grams of water from 60s test';
+        const ratePlaceholder = 'Noch nicht kalibriert – nach 60s-Test Gramm Wasser mit „Kalibrierung speichern“ eintragen';
         const enabledScheduleCount = p.schedules.filter(s => s.enabled).length;
         const scheduleWarnings = [
-          enabledScheduleCount > 0 && !p.enabled ? '<div class="alert alert-warning py-2"><i class="bi bi-exclamation-triangle"></i> Schedule rows are ON, but this pump is blocked because "Allow scheduled dosing for this pump" is OFF.</div>' : '',
-          enabledScheduleCount > 0 && !rateIsConfigured ? '<div class="alert alert-warning py-2"><i class="bi bi-exclamation-triangle"></i> Schedule rows are ON, but this pump is not calibrated. It will not dose until calibration is saved.</div>' : ''
+          enabledScheduleCount > 0 && !p.enabled ? '<div class="alert alert-warning py-2"><i class="bi bi-exclamation-triangle"></i> Zeitplan-Einträge sind an, aber die Pumpe ist gesperrt, weil „Zeitgesteuerte Dosierung erlauben“ aus ist.</div>' : '',
+          enabledScheduleCount > 0 && !rateIsConfigured ? '<div class="alert alert-warning py-2"><i class="bi bi-exclamation-triangle"></i> Zeitplan-Einträge sind an, aber die Pumpe ist nicht kalibriert. Ohne gespeicherte Kalibrierung wird nicht dosiert.</div>' : ''
         ].join('');
         let schedulesHtml = '';
         p.schedules.forEach((s, idx) => {
@@ -1665,22 +1669,22 @@ String htmlMainPage() {
               <div class="schedule-summary">
                 <div class="form-check form-switch mb-0">
                 <input class="form-check-input" type="checkbox" id="p${p.id}s${idx}en" ${s.enabled ? 'checked' : ''} onchange="toggleScheduleFields(${p.id}, ${idx})">
-                <label class="form-check-label" title="Turn this single daily dose time on or off.">Schedule ${idx+1}</label>
+                <label class="form-check-label" title="Diesen einzelnen Tageszeitpunkt ein- oder ausschalten.">Zeitplan ${idx+1}</label>
                 </div>
                 <span class="schedule-off-note" id="p${p.id}s${idx}summary">${scheduleSummary}</span>
               </div>
               <div class="row g-2 schedule-fields mt-2">
                 <div class="col-4">
-                  <label class="form-label">Hour <span class="question" title="Use 24-hour time. Example: 18 means 6 PM.">?</span></label>
-                  <input type="number" min="0" max="23" class="form-control" id="p${p.id}s${idx}h" value="${s.hour}" title="Hour of the day, from 0 to 23." oninput="toggleScheduleFields(${p.id}, ${idx})">
+                  <label class="form-label">Stunde <span class="question" title="24-Stunden-Zeit. Beispiel: 18 = 18:00.">?</span></label>
+                  <input type="number" min="0" max="23" class="form-control" id="p${p.id}s${idx}h" value="${s.hour}" title="Stunde des Tages, 0 bis 23." oninput="toggleScheduleFields(${p.id}, ${idx})">
                 </div>
                 <div class="col-4">
-                  <label class="form-label">Minute <span class="question" title="Minute of the hour. Example: 30 means half past the hour.">?</span></label>
-                  <input type="number" min="0" max="59" class="form-control" id="p${p.id}s${idx}m" value="${s.minute}" title="Minute, from 0 to 59." oninput="toggleScheduleFields(${p.id}, ${idx})">
+                  <label class="form-label">Minute <span class="question" title="Minute der Stunde. Beispiel: 30 = halbe Stunde.">?</span></label>
+                  <input type="number" min="0" max="59" class="form-control" id="p${p.id}s${idx}m" value="${s.minute}" title="Minute, 0 bis 59." oninput="toggleScheduleFields(${p.id}, ${idx})">
                 </div>
                 <div class="col-4">
-                  <label class="form-label">ml <span class="question" title="How many milliliters this pump should dose at this time. Start small until you trust the setup.">?</span></label>
-                  <input type="number" min="0.1" max="999" step="0.1" class="form-control" id="p${p.id}s${idx}ml" value="${s.ml}" title="Dose amount in milliliters, from 0.1 to 999." oninput="toggleScheduleFields(${p.id}, ${idx})">
+                  <label class="form-label">ml <span class="question" title="Wie viele Milliliter die Pumpe zu dieser Zeit dosieren soll. Zuerst kleine Werte testen.">?</span></label>
+                  <input type="number" min="0.1" max="999" step="0.1" class="form-control" id="p${p.id}s${idx}ml" value="${s.ml}" title="Dosiermenge in Millilitern, 0,1 bis 999." oninput="toggleScheduleFields(${p.id}, ${idx})">
                 </div>
               </div>
             </div>
@@ -1690,67 +1694,67 @@ String htmlMainPage() {
           <div class="pump-card">
             <div class="pump-header">
               <div>
-                <h2 class="h4 pump-title"><span class="pump-icon"><i class="bi bi-cpu"></i></span>${escapeHtml(p.name)} <span class="question" title="One dosing head. Give it a name like Alkalinity, Calcium, Magnesium, or Trace.">?</span></h2>
-                <div class="mini-help mt-2">Prime the line, calibrate the pump, test manually, then enable schedules.</div>
+                <h2 class="h4 pump-title"><span class="pump-icon"><i class="bi bi-cpu"></i></span>${escapeHtml(p.name)} <span class="question" title="Ein Dosierkopf. Name z. B. Alkalität, Calcium, Magnesium oder Spurenelemente.">?</span></h2>
+                <div class="mini-help mt-2">Leitung spülen, Pumpe kalibrieren, manuell testen, dann Zeitpläne aktivieren.</div>
               </div>
               <div class="text-lg-end">
-                <span class="badge rounded-pill text-bg-${p.enabled ? 'success' : 'secondary'}">${p.enabled ? 'Scheduled dosing allowed' : 'Schedules blocked'}</span>
-                <div class="mini-help mt-2">${rateIsConfigured ? pumpRate.toFixed(4) + ' ml/sec' : 'Not calibrated'}</div>
+                <span class="badge rounded-pill text-bg-${p.enabled ? 'success' : 'secondary'}">${p.enabled ? 'Zeitplanung erlaubt' : 'Zeitplanung gesperrt'}</span>
+                <div class="mini-help mt-2">${rateIsConfigured ? pumpRate.toFixed(4) + ' ml/sec' : 'Nicht kalibriert'}</div>
               </div>
             </div>
             <div class="mb-2">
-              <span class="info-pill" title="This is the ESP32 pin connected to this pump driver's MOSFET gate."><i class="bi bi-lightning-charge text-warning"></i> Output: GPIO${p.pin}</span>
-              <span class="info-pill" title="Pump numbering in this page starts at 1, but the firmware stores it internally from 0."><i class="bi bi-hash text-primary"></i> Pump ${p.id + 1}</span>
-              <span class="info-pill" title="Enabled schedule rows for this pump."><i class="bi bi-calendar-check text-success"></i> ${enabledScheduleCount} schedules on</span>
+              <span class="info-pill" title="ESP32-Pin zum MOSFET-Gate dieses Pumpentreibers."><i class="bi bi-lightning-charge text-warning"></i> Ausgang: GPIO${p.pin}</span>
+              <span class="info-pill" title="Pumpennummerierung beginnt hier bei 1, intern ab 0."><i class="bi bi-hash text-primary"></i> Pumpe ${p.id + 1}</span>
+              <span class="info-pill" title="Aktive Zeitplan-Einträge für diese Pumpe."><i class="bi bi-calendar-check text-success"></i> ${enabledScheduleCount} Zeitpläne aktiv</span>
             </div>
             <div class="form-check form-switch mb-3">
-              <input class="form-check-input" type="checkbox" id="p${p.id}en" ${p.enabled ? 'checked' : ''} title="Allows this pump to run from its daily schedule rows. It does not start the pump immediately." onchange="rememberPumpDraft(${p.id})">
-              <label class="form-check-label">Allow scheduled dosing for this pump <span class="question" title="This does not turn the pump on now. It only allows enabled schedule rows below to run at their saved time. Manual Dose, Prime, and Calibration still work when this is off.">?</span></label>
+              <input class="form-check-input" type="checkbox" id="p${p.id}en" ${p.enabled ? 'checked' : ''} title="Erlaubt dieser Pumpe, ihre Tageszeitpläne auszuführen. Startet die Pumpe nicht sofort." onchange="rememberPumpDraft(${p.id})">
+              <label class="form-check-label">Zeitgesteuerte Dosierung für diese Pumpe erlauben <span class="question" title="Schaltet die Pumpe nicht jetzt ein. Erlaubt nur aktiven Zeitplan-Einträgen, zur gespeicherten Zeit zu laufen. Manuelle Dosis, Spülen und Kalibrierung funktionieren auch bei aus.">?</span></label>
             </div>
             <div class="row g-3">
               <div class="col-lg-6">
-                <label class="form-label">Pump name <span class="question" title="A friendly name for what this pump doses.">?</span></label>
-                <input type="text" class="form-control" id="p${p.id}name" value="${escapeHtml(p.name)}" title="Example: Alkalinity, Calcium, Magnesium, Food, Trace." oninput="rememberPumpDraft(${p.id})">
+                <label class="form-label">Pumpenname <span class="question" title="Name für das, was diese Pumpe dosiert.">?</span></label>
+                <input type="text" class="form-control" id="p${p.id}name" value="${escapeHtml(p.name)}" title="Beispiel: Alkalität, Calcium, Magnesium, Futter, Spurenelemente." oninput="rememberPumpDraft(${p.id})">
               </div>
               <div class="col-lg-6">
-                <label class="form-label">Pump speed after calibration <span class="question" title="This is calculated automatically from calibration. You normally do not type grams here. Run Calibrate 60s, collect water, then enter the collected grams in Save Calibration.">?</span></label>
-                <input type="number" step="0.001" min="0" class="form-control" id="p${p.id}rate" value="${rateValue}" placeholder="${ratePlaceholder}" title="Calculated unit: ml/sec. Leave blank until you run calibration, or enter a known ml/sec value only if you already measured it." oninput="rememberPumpDraft(${p.id})">
-                <div class="hint">${rateIsConfigured ? 'Configured flow rate. Unit is milliliters per second.' : 'Not calibrated yet. Use water: run Calibrate 60s, weigh the collected water in grams, then click Save Calibration.'}</div>
+                <label class="form-label">Pumpengeschwindigkeit nach Kalibrierung <span class="question" title="Wird automatisch aus der Kalibrierung berechnet. Hier normalerweise keine Gramm eintragen. 60s kalibrieren, Wasser auffangen, Gramm unter „Kalibrierung speichern“ eingeben.">?</span></label>
+                <input type="number" step="0.001" min="0" class="form-control" id="p${p.id}rate" value="${rateValue}" placeholder="${ratePlaceholder}" title="Einheit: ml/s. Leer lassen bis zur Kalibrierung, oder bekannte ml/s eintragen." oninput="rememberPumpDraft(${p.id})">
+                <div class="hint">${rateIsConfigured ? 'Konfigurierte Förderrate in Millilitern pro Sekunde.' : 'Nicht kalibriert yet. Use water: run 60s kalibrieren, weigh the collected water in grams, then click Kalibrierung speichern.'}</div>
               </div>
             </div>
             <div class="calibration-guide">
-              <div class="calibration-guide-title"><i class="bi bi-clipboard-check text-primary"></i> Calibration steps for this pump</div>
+              <div class="calibration-guide-title"><i class="bi bi-clipboard-check text-primary"></i> Kalibrierschritte für diese Pumpe</div>
               <div class="calibration-steps">
                 <div class="calibration-step">
                   <span class="step-number">1</span>
-                  <span class="step-text"><b>Fill the tube</b>Click Start Prime until liquid reaches the end of the dosing line.</span>
+                  <span class="step-text"><b>Leitung füllen</b>„Spülen starten“ drücken, bis Flüssigkeit am Ende der Leitung ankommt.</span>
                 </div>
                 <div class="calibration-step">
                   <span class="step-number">2</span>
-                  <span class="step-text"><b>Stop priming</b>Click Stop Prime when the tube is full and no air remains.</span>
+                  <span class="step-text"><b>Spülen beenden</b>„Spülen stoppen“, wenn die Leitung voll ist und keine Luft mehr enthalten ist.</span>
                 </div>
                 <div class="calibration-step">
                   <span class="step-number">3</span>
-                  <span class="step-text"><b>Run the test</b>Put the outlet in a measuring cup and click Calibrate 60s.</span>
+                  <span class="step-text"><b>Testlauf</b>Auslauf in einen Messbecher, dann „60s kalibrieren“.</span>
                 </div>
                 <div class="calibration-step">
                   <span class="step-number">4</span>
-                  <span class="step-text"><b>Save the result</b>Weigh the collected water in grams, then click Save Calibration.</span>
+                  <span class="step-text"><b>Ergebnis speichern</b>Aufgefangenes Wasser in Gramm wiegen, dann „Kalibrierung speichern“.</span>
                 </div>
               </div>
             </div>
             <div class="d-flex flex-wrap gap-2 mb-3 action-row">
-              <button class="btn btn-success" onclick="savePump(${p.id})" title="Saves this pump name, calibration rate, and schedule settings."><i class="bi bi-save"></i> Save Pump Settings</button>
-              <button class="btn btn-primary" onclick="primeStart(${p.id})" title="Runs this pump until you press Stop Prime, or until the safety timeout. Use this to fill empty tubing."><i class="bi bi-play-fill"></i> Start Prime</button>
-              <button class="btn btn-outline-primary" onclick="primeStop()" title="Stops priming or any currently running pump."><i class="bi bi-stop-fill"></i> Stop Prime</button>
-              <button class="btn btn-warning" onclick="calRun(${p.id})" title="Runs the pump for exactly 60 seconds so you can measure how much water came out."><i class="bi bi-speedometer2"></i> Calibrate 60s</button>
-              <button class="btn btn-outline-secondary" onclick="calSave(${p.id})" title="Enter the grams of water collected during the 60 second calibration run."><i class="bi bi-calculator"></i> Save Calibration</button>
-              <button class="btn btn-info" onclick="manual(${p.id})" title="Runs a one-time dose now. Good for testing before enabling schedules."><i class="bi bi-droplet"></i> Manual Dose Now</button>
+              <button class="btn btn-success" onclick="savePump(${p.id})" title="Speichert Pumpenname, Kalibrierung und Zeitpläne."><i class="bi bi-save"></i> Pumpeneinstellungen speichern</button>
+              <button class="btn btn-primary" onclick="primeStart(${p.id})" title="Läuft bis „Spülen stoppen“ oder Sicherheits-Timeout. Zum Füllen leerer Schläuche."><i class="bi bi-play-fill"></i> Spülen starten</button>
+              <button class="btn btn-outline-primary" onclick="primeStop()" title="Stoppt Spülen oder jede laufende Pumpe."><i class="bi bi-stop-fill"></i> Spülen stoppen</button>
+              <button class="btn btn-warning" onclick="calRun(${p.id})" title="Lässt die Pumpe genau 60 Sekunden laufen, damit Sie die Wassermenge messen können."><i class="bi bi-speedometer2"></i> 60s kalibrieren</button>
+              <button class="btn btn-outline-secondary" onclick="calSave(${p.id})" title="Gramm Wasser aus dem 60-Sekunden-Lauf eingeben."><i class="bi bi-calculator"></i> Kalibrierung speichern</button>
+              <button class="btn btn-info" onclick="manual(${p.id})" title="Einmalige Dosis jetzt. Gut zum Testen vor Zeitplänen."><i class="bi bi-droplet"></i> Manuelle Dosis jetzt</button>
             </div>
             <details id="p${p.id}schedulePanel" class="schedule-details" ${schedulePanelOpen[p.id] !== undefined ? (schedulePanelOpen[p.id] ? 'open' : '') : (enabledScheduleCount > 0 ? 'open' : '')} ontoggle="rememberSchedulePanel(${p.id})">
-              <summary><i class="bi bi-calendar-week"></i> Daily schedules (${enabledScheduleCount} on)</summary>
-              <div class="hint mb-2">Open this only when you want automatic dosing. A schedule row only shows its time and ml fields after you turn that row on.</div>
-              <div class="hint mb-2">Important: click Save Pump Settings after changing schedules. The pump also must be calibrated before scheduled dosing can run.</div>
+              <summary><i class="bi bi-calendar-week"></i> Tageszeitpläne (${enabledScheduleCount} aktiv)</summary>
+              <div class="hint mb-2">Nur öffnen für automatische Dosierung. Uhrzeit und ml erscheinen erst, wenn der Eintrag eingeschaltet ist.</div>
+              <div class="hint mb-2">Important: click Pumpeneinstellungen speichern after changing schedules. The pump also must be calibrated before scheduled dosing can run.</div>
               ${scheduleWarnings}
               ${schedulesHtml}
             </details>
@@ -1760,10 +1764,10 @@ String htmlMainPage() {
       // Render RAM-only debug logs
       const lc = document.getElementById('floatingLogContainer');
       if (lc) {
-        lc.value = data.logs.length ? data.logs.slice().reverse().join('\n') : 'No logs yet.';
+        lc.value = data.logs.length ? data.logs.slice().reverse().join('\n') : 'Noch keine Einträge.';
       }
       } catch (err) {
-        document.getElementById('statusMsg').innerHTML = `<b>Page render error:</b> ${escapeHtml(err.message)}`;
+        document.getElementById('statusMsg').innerHTML = `<b>Seitenfehler:</b> ${escapeHtml(err.message)}`;
       }
     };
     // Render timezone options from the same list used on the server
@@ -1837,7 +1841,7 @@ String htmlMainPage() {
       const res = await fetch(url);
       const text = await res.text();
       if (!res.ok) {
-        alert(text || `Request failed (${res.status})`);
+        alert(text || `Anfrage fehlgeschlagen (${res.status})`);
         await loadStatus();
         return false;
       }
@@ -1847,7 +1851,7 @@ String htmlMainPage() {
     // Save timezone selection
     window.saveTZ = async () => {
       const tz = document.getElementById('tzSelect').value;
-      if (!await requestAction(`/saveTZ?tz=${encodeURIComponent(tz)}`, 'Timezone saved.  Will apply on next reload.')) return;
+      if (!await requestAction(`/saveTZ?tz=${encodeURIComponent(tz)}`, 'Zeitzone gespeichert. Wirkt nach dem nächsten Neuladen.')) return;
       loadStatus();
     };
     // Save pump configuration
@@ -1869,7 +1873,7 @@ String htmlMainPage() {
         qs.append(`s${s}m`, document.getElementById(`p${id}s${s}m`).value);
         qs.append(`s${s}ml`, document.getElementById(`p${id}s${s}ml`).value);
       }
-      if (!await requestAction('/savePump?' + qs.toString(), 'Pump settings saved.')) return;
+      if (!await requestAction('/savePump?' + qs.toString(), 'Pumpeneinstellungen gespeichert.')) return;
       delete pumpDrafts[id];
       await loadStatus();
     };
@@ -1885,22 +1889,22 @@ String htmlMainPage() {
     };
     // Start calibration run (60 seconds)
     window.calRun = async (id) => {
-      if (!confirm('Run pump for 60 seconds for calibration? Make sure a measuring vessel is ready.')) return;
+      if (!confirm('Pumpe 60 Sekunden kalibrieren? Messgefäß bereithalten.')) return;
       if (!await requestAction(`/calRun?p=${id}`)) return;
-      alert('Calibration run started.  After 60 seconds, measure the water in grams and click Save Calibration.');
+      alert('Calibration run started.  After 60 seconds, measure the water in grams and click Kalibrierung speichern.');
       await loadStatus();
     };
     // Save calibration result
     window.calSave = async (id) => {
-      const grams = prompt('Enter measured water weight in grams:', '60');
+      const grams = prompt('Gemessenes Wassergewicht in Gramm:', '60');
       if (!grams) return;
-      if (!await requestAction(`/calSave?p=${id}&grams=${encodeURIComponent(grams)}`, 'Calibration saved.')) return;
+      if (!await requestAction(`/calSave?p=${id}&grams=${encodeURIComponent(grams)}`, 'Kalibrierung gespeichert.')) return;
       delete pumpDrafts[id];
       await loadStatus();
     };
     // Start a manual dose
     window.manual = async (id) => {
-      const ml = prompt('Enter dose volume in ml (0.1 to 999):', '5');
+      const ml = prompt('Dosiermenge in ml (0,1 bis 999):', '5');
       if (!ml) return;
       if (!await requestAction(`/manual?p=${id}&ml=${encodeURIComponent(ml)}`)) return;
       await loadStatus();
@@ -1908,8 +1912,8 @@ String htmlMainPage() {
     window.savePumpCount = async () => {
       const n = Number(document.getElementById('pumpCountSelect').value);
       const current = lastStatus ? lastStatus.pumpCount : n;
-      if (n < current && !confirm(`Hide channels ${n + 1} to ${current}? Their settings are kept, but their schedules are paused until you turn them on again.`)) return;
-      if (!await requestAction(`/setPumpCount?n=${n}`, 'Pump channels saved.')) return;
+      if (n < current && !confirm(`Kanäle ${n + 1} bis ${current} ausblenden? Einstellungen bleiben, Zeitpläne sind pausiert, bis Sie sie wieder einschalten.`)) return;
+      if (!await requestAction(`/setPumpCount?n=${n}`, 'Pumpenkanäle gespeichert.')) return;
       Object.keys(pumpDrafts).forEach(id => { if (Number(id) >= n) delete pumpDrafts[id]; });
       await loadStatus();
     };
@@ -1918,7 +1922,7 @@ String htmlMainPage() {
       await loadStatus();
     };
     window.otaInstall = async () => {
-      if (!confirm('Install the firmware update now? Pumps are locked until the controller restarts. All settings are kept.')) return;
+      if (!confirm('Firmware-Update jetzt installieren? Pumpen sind bis zum Neustart gesperrt. Alle Einstellungen bleiben erhalten.')) return;
       if (!await requestAction('/otaInstall')) return;
       await loadStatus();
     };
@@ -1934,17 +1938,17 @@ String htmlMainPage() {
     };
     // Reset WiFi
     window.resetWifi = async () => {
-      if (!confirm('Reset WiFi settings and reboot into setup mode?')) return;
+      if (!confirm('WLAN zurücksetzen und im Setup-Modus neu starten?')) return;
       await fetch('/reset');
-      alert('Device will reboot into setup mode.');
+      alert('Gerät startet im Setup-Modus neu.');
     };
     // Factory reset all saved settings
     window.factoryReset = async () => {
-      const warning = 'Factory reset will delete ALL saved MarineDose settings: WiFi, timezone, pump names, calibration rates, schedules, and schedule history. The controller will reboot into setup mode. Continue?';
+      const warning = 'Werkseinstellungen löschen ALLE gespeicherten MarineDose-Daten: WLAN, Zeitzone, Pumpennamen, Kalibrierung, Zeitpläne und Verlauf. Der Controller startet im Setup-Modus neu. Fortfahren?';
       if (!confirm(warning)) return;
-      if (!confirm('Last confirmation: this cannot be undone from the web page. Restore factory defaults now?')) return;
+      if (!confirm('Letzte Bestätigung: von der Webseite nicht rückgängig. Werkseinstellungen jetzt wiederherstellen?')) return;
       await fetch('/factoryReset');
-      alert('Factory reset started. The controller will reboot into setup mode.');
+      alert('Werkseinstellung gestartet. Der Controller startet im Setup-Modus neu.');
     };
     // Initial load; loadStatus schedules the next refresh itself
     loadStatus();
@@ -2320,7 +2324,7 @@ void handleStop() {
 
 bool rejectDuringOta() {
   if (!otaInstalling) return false;
-  server.send(423, "text/plain", "Firmware update in progress. Pumps are locked until the controller restarts.");
+  server.send(423, "text/plain", "Firmware-Update läuft. Pumpen sind bis zum Neustart gesperrt.");
   return true;
 }
 
@@ -2331,16 +2335,16 @@ bool rejectDuringOta() {
 void handleSetPumpCount() {
   int n = 0;
   if (!readIntArgStrict("n", n) || !isValidPumpCount(n)) {
-    server.send(400, "text/plain", "Pump count must be 2, 4 or 8");
+    server.send(400, "text/plain", "Kanalanzahl muss 2, 4 oder 8 sein");
     return;
   }
   if (rejectDuringOta()) return;
   if (runState.running) {
-    server.send(409, "text/plain", "Stop all pumps before changing the channel count");
+    server.send(409, "text/plain", "Vor Änderung der Kanalanzahl alle Pumpen stoppen");
     return;
   }
   if (n == activePumpCount) {
-    server.send(200, "text/plain", "Pump count unchanged");
+    server.send(200, "text/plain", "Kanalanzahl unverändert");
     return;
   }
   int previous = activePumpCount;
@@ -2351,7 +2355,7 @@ void handleSetPumpCount() {
     digitalWrite(PUMP_PINS[i], LOW);
   }
   serialLogf("WEB /setPumpCount: %d -> %d channels", previous, n);
-  server.send(200, "text/plain", "Pump count saved");
+  server.send(200, "text/plain", "Kanalanzahl gespeichert");
 }
 
 void handleOtaStatus() {
@@ -2364,7 +2368,7 @@ void handleOtaCheck() {
     server.send(409, "text/plain", err);
     return;
   }
-  server.send(202, "text/plain", "Checking for updates");
+  server.send(202, "text/plain", "Update-Prüfung gestartet");
 }
 
 void handleOtaInstall() {
@@ -2374,7 +2378,7 @@ void handleOtaInstall() {
     return;
   }
   serialLogf("WEB /otaInstall: update started");
-  server.send(202, "text/plain", "Update started. The controller restarts when it is done.");
+  server.send(202, "text/plain", "Update gestartet. Der Controller startet danach neu.");
 }
 
 void handleOtaAuto() {
@@ -2386,7 +2390,7 @@ void handleOtaAuto() {
   otaAutoInstall = (enabled == 1);
   saveOtaAuto();
   serialLogf("WEB /otaAuto: automatic install %s", otaAutoInstall ? "on" : "off");
-  server.send(200, "text/plain", otaAutoInstall ? "Automatic updates enabled" : "Automatic updates disabled");
+  server.send(200, "text/plain", otaAutoInstall ? "Automatische Updates aktiviert" : "Automatische Updates deaktiviert");
 }
 
 // -----------------------------------------------------------------------------
