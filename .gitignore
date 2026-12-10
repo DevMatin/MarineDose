@@ -1,0 +1,31 @@
+.DS_Store
+.idea/
+.vscode/
+*.iml
+
+# Android / Gradle
+.gradle/
+build/
+local.properties
+captures/
+.externalNativeBuild/
+.cxx/
+*.keystore
+*.jks
+
+# Arduino build output
+source/arduino/**/build/
+*.elf
+*.map
+
+# Binaries are published via GitHub Releases
+apk/
+*.bin
+
+# Legacy media pending replacement with MarineDose assets
+README.html
+3d-model/*.3mf
+docs/assets/prototype/
+docs/assets/screenshots/
+docs/assets/3d-model/
+docs/assets/vendor/

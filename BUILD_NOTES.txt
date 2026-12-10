@@ -1,0 +1,18 @@
+MarineDose Build Notes
+======================
+
+Firmware
+- Sketch: source/arduino/MarineDose/MarineDose.ino
+- Board: ESP32 Dev Module (classic ESP32)
+- Partition scheme: Default 4MB with OTA (FQBN esp32:esp32:esp32:PartitionScheme=default)
+- Version: FW_VERSION build flag, set from the Git tag by .github/workflows/firmware-release.yml
+
+Release flow
+1. Push a tag vX.Y.Z.
+2. GitHub Actions compiles the sketch with arduino-cli.
+3. The release receives MarineDose-X.Y.Z.bin and firmware-manifest.json (version, hw, url, sha256, size).
+4. Devices read releases/latest/download/firmware-manifest.json and offer the update.
+
+Android
+- Contract tests: cd source/android/android-api-contract && ../gradlew test
+- App build: cd source/android && ./gradlew :app:assembleDebug

@@ -1,0 +1,90 @@
+name: Firmware release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build (vMAJOR.MINOR.PATCH)"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  FQBN: esp32:esp32:esp32:PartitionScheme=default
+  ESP32_CORE_VERSION: 4.0.0
+  ESP32_INDEX_URL: https://espressif.github.io/arduino-esp32/package_esp32_index.json
+  SKETCH_DIR: source/arduino/MarineDose
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve tag
+        id: ver
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          if [[ ! "$TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "Tag '$TAG' must match vMAJOR.MINOR.PATCH" >&2
+            exit 1
+          fi
+          {
+            echo "tag=$TAG"
+            echo "version=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
+            echo "major=${BASH_REMATCH[1]}"
+            echo "minor=${BASH_REMATCH[2]}"
+            echo "patch=${BASH_REMATCH[3]}"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.ver.outputs.tag }}
+
+      - uses: arduino/setup-arduino-cli@v2
+
+      - name: Install ESP32 core
+        run: |
+          arduino-cli core update-index --additional-urls "$ESP32_INDEX_URL"
+          arduino-cli core install "esp32:esp32@${ESP32_CORE_VERSION}" --additional-urls "$ESP32_INDEX_URL"
+
+      - name: Compile
+        run: |
+          arduino-cli compile \
+            --fqbn "$FQBN" \
+            --build-property "compiler.cpp.extra_flags=-DFW_VERSION_MAJOR=${{ steps.ver.outputs.major }} -DFW_VERSION_MINOR=${{ steps.ver.outputs.minor }} -DFW_VERSION_PATCH=${{ steps.ver.outputs.patch }}" \
+            --output-dir build \
+            "$SKETCH_DIR"
+
+      - name: Package assets
+        run: |
+          V="${{ steps.ver.outputs.version }}"
+          TAG="${{ steps.ver.outputs.tag }}"
+          BIN="MarineDose-${V}.bin"
+          mkdir -p dist
+          cp build/MarineDose.ino.bin "dist/${BIN}"
+          cp build/MarineDose.ino.merged.bin "dist/MarineDose-${V}-usb-full.bin"
+          if ! strings "dist/${BIN}" | grep -qx "${V}"; then
+            echo "Version ${V} not found in firmware image" >&2
+            exit 1
+          fi
+          SHA=$(sha256sum "dist/${BIN}" | cut -d' ' -f1)
+          SIZE=$(stat -c%s "dist/${BIN}")
+          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${BIN}"
+          jq -n --arg version "$V" --arg url "$URL" --arg sha "$SHA" --argjson size "$SIZE" \
+            '{version: $version, hw: "esp32", url: $url, sha256: $sha, size: $size}' > dist/firmware-manifest.json
+          (cd dist && sha256sum MarineDose-*.bin > SHA256SUMS.txt)
+          cat dist/firmware-manifest.json
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "MarineDose ${{ steps.ver.outputs.version }}" --generate-notes --verify-tag
+          fi
